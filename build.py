@@ -9,7 +9,7 @@ Output: site/index.json and three sets of squares the app loads around a plot:
 Coordinates are stored as integers (degrees × 1e5, about 1 m), lines delta-encoded.
 Data © OpenStreetMap contributors, available under the Open Database License (ODbL).
 """
-import json, math, os, re, sys, glob, datetime, shutil
+import json, math, os, re, sys, glob, datetime, shutil, subprocess
 
 FINE, COARSE, PTS = 0.05, 0.25, 1.0
 MAIN = r'^(motorway|trunk|primary|secondary|tertiary)$'
@@ -100,7 +100,7 @@ def cells(lng0, lat0, lng1, lat1, size):
             yield ix, iy
 
 
-def add_line(store, size, k, e, coords):
+def add_line(out, layer, size, k, e, coords):
     """Cut a line into the squares it passes through (each piece keeps whole segments)."""
     runs = {}                                         # cell -> list of runs, each a list of points
     last = {}                                         # cell -> index of the last segment added
@@ -116,7 +116,7 @@ def add_line(store, size, k, e, coords):
             for p in r:
                 x, y = round(p[0] * Q), round(p[1] * Q)
                 flat += [x - px, y - py]; px, py = x, y
-            store.setdefault(c, []).append(dict(k=k, g=flat, **e))
+            out.write(f'{layer}/{c[0]}_{c[1]}\t' + json.dumps(dict(k=k, g=flat, **e), ensure_ascii=False, separators=(',', ':')) + '\n')
 
 
 def read_poly(path):
@@ -137,41 +137,55 @@ def read_poly(path):
 
 
 def main(src, out):
-    fine, coarse, pts = {}, {}, {}
+    """Regions are read one at a time; every square piece goes to a scratch file that is sorted on disk,
+    so even large countries need little memory."""
+    tmp = os.path.join(src, 'pieces.tsv')
     n = {}
-    for f in sorted(glob.glob(os.path.join(src, '*.geojsonseq'))):
-        for ln in open(f, encoding='utf-8'):
-            ln = ln.strip().lstrip('\x1e')
-            if not ln: continue
-            try: feat = json.loads(ln)
-            except ValueError: continue
-            g, geom = feat.get('properties') or {}, feat.get('geometry')
-            if not geom: continue
-            for k in classify(g):
-                n[k] = n.get(k, 0) + 1
-                e = extra(k, g)
-                if k in ('village', 'town', 'school', 'health', 'shop'):
-                    p = point_of(geom)
-                    if not p: continue
-                    c = (math.floor(p[0] / PTS), math.floor(p[1] / PTS))
-                    pts.setdefault(c, []).append(dict(k=k, g=[round(p[0] * Q), round(p[1] * Q)], **e))
-                elif k == 'road':
-                    for ln2 in lines_of(geom):
-                        if len(ln2) >= 2: add_line(fine, FINE, k, e, ln2)
-                else:
-                    for ln2 in lines_of(geom):
-                        ln2 = simplify(ln2, 5)
-                        if len(ln2) >= 2: add_line(coarse, COARSE, k, e, ln2)
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        for f in sorted(glob.glob(os.path.join(src, '*.geojsonseq'))):
+            for ln in open(f, encoding='utf-8'):
+                ln = ln.strip().lstrip('\x1e')
+                if not ln: continue
+                try: feat = json.loads(ln)
+                except ValueError: continue
+                g, geom = feat.get('properties') or {}, feat.get('geometry')
+                if not geom: continue
+                for k in classify(g):
+                    n[k] = n.get(k, 0) + 1
+                    e = extra(k, g)
+                    if k in ('village', 'town', 'school', 'health', 'shop'):
+                        p = point_of(geom)
+                        if not p: continue
+                        fh.write(f'p/{math.floor(p[0] / PTS)}_{math.floor(p[1] / PTS)}\t'
+                                 + json.dumps(dict(k=k, g=[round(p[0] * Q), round(p[1] * Q)], **e), ensure_ascii=False, separators=(',', ':')) + '\n')
+                    elif k == 'road':
+                        for ln2 in lines_of(geom):
+                            if len(ln2) >= 2: add_line(fh, 'f', FINE, k, e, ln2)
+                    else:
+                        for ln2 in lines_of(geom):
+                            ln2 = simplify(ln2, 5)
+                            if len(ln2) >= 2: add_line(fh, 'c', COARSE, k, e, ln2)
+            print('read', os.path.basename(f), n, flush=True)
+    srt = tmp + '.sorted'
+    subprocess.run(['sort', '-t', '\t', '-k1,1', '-S', '1G', '-T', src, '-o', srt, tmp], check=True, env=dict(os.environ, LC_ALL='C'))
+    os.remove(tmp)
     if os.path.exists(out): shutil.rmtree(out)
-    sizes = {}
-    for name, store in (('f', fine), ('c', coarse), ('p', pts)):
-        os.makedirs(os.path.join(out, name))
-        total = 0
-        for (ix, iy), items in store.items():
-            body = json.dumps(items, ensure_ascii=False, separators=(',', ':'))
-            open(os.path.join(out, name, f'{ix}_{iy}.json'), 'w', encoding='utf-8').write(body)
-            total += len(body)
-        sizes[name] = (len(store), total)
+    for d in ('f', 'c', 'p'): os.makedirs(os.path.join(out, d))
+    keys = {'f': [], 'c': [], 'p': []}
+    sizes = {'f': 0, 'c': 0, 'p': 0}
+    cur, items = None, []
+    def flush():
+        if cur is None: return
+        body = '[' + ','.join(items) + ']'
+        open(os.path.join(out, cur + '.json'), 'w', encoding='utf-8').write(body)
+        keys[cur[0]].append(cur[2:]); sizes[cur[0]] += len(body.encode())
+    with open(srt, encoding='utf-8') as fh:
+        for ln in fh:
+            key, item = ln.rstrip('\n').split('\t', 1)
+            if key != cur: flush(); cur, items = key, []
+            items.append(item)
+    flush()
+    os.remove(srt)
     areas = []
     for p in sorted(glob.glob(os.path.join(src, '*.poly'))):
         for r in read_poly(p): areas.append([[round(x, 4), round(y, 4)] for x, y in r])
@@ -179,13 +193,14 @@ def main(src, out):
         'v': 1, 'built': datetime.date.today().isoformat(),
         'sizes': {'f': FINE, 'c': COARSE, 'p': PTS},
         'areas': areas,                               # outlines of the regions this data covers
-        'f': sorted(f'{a}_{b}' for a, b in fine), 'c': sorted(f'{a}_{b}' for a, b in coarse), 'p': sorted(f'{a}_{b}' for a, b in pts),
+        'f': sorted(keys['f']), 'c': sorted(keys['c']), 'p': sorted(keys['p']),
         'attribution': '© OpenStreetMap contributors (ODbL)',
     }
     json.dump(index, open(os.path.join(out, 'index.json'), 'w'), separators=(',', ':'))
     open(os.path.join(out, '.nojekyll'), 'w').close()
     print('features:', n)
-    print('squares (count, bytes):', sizes, 'areas:', len(areas))
+    print('squares (count, MB):', {k: (len(keys[k]), round(sizes[k] / 1e6, 1)) for k in keys},
+          'total MB:', round(sum(sizes.values()) / 1e6, 1), 'index KB:', round(os.path.getsize(os.path.join(out, 'index.json')) / 1024), 'outline rings:', len(areas))
 
 
 if __name__ == '__main__':

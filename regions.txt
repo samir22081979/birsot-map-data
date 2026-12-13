@@ -1,3 +1,7 @@
 # Geofabrik regions to include (path under https://download.geofabrik.de/, without -latest.osm.pbf)
 asia/azerbaijan
 europe/georgia
+asia/uzbekistan
+asia/kazakhstan
+asia/tajikistan
+asia/turkmenistan
