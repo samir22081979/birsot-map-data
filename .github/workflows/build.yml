@@ -1,0 +1,60 @@
+name: Build map data
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [build.py, regions.txt, .github/workflows/build.yml]
+  schedule:
+    - cron: '23 2 3 * *'          # monthly, on the 3rd at 02:23 UTC
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install osmium
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+      - name: Download and filter OpenStreetMap extracts
+        run: |
+          mkdir -p work
+          grep -v '^\s*#' regions.txt | grep -v '^\s*$' | while read -r R; do
+            N=$(basename "$R")
+            curl -fsSL --retry 3 -o "work/$N.osm.pbf" "https://download.geofabrik.de/$R-latest.osm.pbf"
+            curl -fsSL --retry 3 -o "work/$N.poly" "https://download.geofabrik.de/$R.poly"
+            osmium tags-filter "work/$N.osm.pbf" \
+              w/highway=motorway,trunk,primary,secondary,tertiary,unclassified,residential,living_street,motorway_link,trunk_link,primary_link,secondary_link,tertiary_link \
+              w/power=line,minor_line,cable w/man_made=pipeline w/pipeline \
+              w/waterway=river,stream,canal wr/natural=water w/natural=coastline \
+              nwr/amenity=school,kindergarten,hospital,clinic,doctors nwr/healthcare=hospital,clinic,centre,doctor \
+              nwr/shop=supermarket,convenience,general,grocery n/place=village,town,city,hamlet,suburb \
+              -o "work/$N.filtered.pbf" --overwrite
+            osmium export "work/$N.filtered.pbf" -f geojsonseq -o "work/$N.geojsonseq" --overwrite \
+              -x print_record_separator=false
+            rm "work/$N.osm.pbf"
+            ls -la work
+          done
+      - name: Build map squares
+        run: python3 build.py work site && du -sh site && find site -type f | wc -l
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

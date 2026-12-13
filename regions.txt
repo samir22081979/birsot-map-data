@@ -1,0 +1,3 @@
+# Geofabrik regions to include (path under https://download.geofabrik.de/, without -latest.osm.pbf)
+asia/azerbaijan
+europe/georgia
