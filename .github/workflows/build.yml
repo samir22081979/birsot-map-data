@@ -44,6 +44,8 @@ jobs:
             rm "work/$N.osm.pbf"
             ls -la work
           done
+      - name: Download the sea coast (Natural Earth, public domain)
+        run: curl -fsSL --retry 3 -o work/ne_10m_coastline.geojson https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_coastline.geojson
       - name: Build map squares
         run: python3 build.py work site && du -sh site && find site -type f | wc -l
       - uses: actions/upload-pages-artifact@v3

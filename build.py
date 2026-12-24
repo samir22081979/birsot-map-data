@@ -6,12 +6,14 @@ Output: site/index.json and three sets of squares the app loads around a plot:
   f/X_Y.json  0.05° squares: every public road (for "nearest road")
   c/X_Y.json  0.25° squares: main roads, power lines, gas pipes, water (shapes simplified to ~5 m)
   p/X_Y.json  1°   squares: villages, towns, schools, clinics, shops (one point each)
+  s/X_Y.json  2°   squares, whole world: sea coast lines from Natural Earth (public domain, 1:10m), for "distance to the sea"
 Coordinates are stored as integers (degrees × 1e5, about 1 m), lines delta-encoded.
 Data © OpenStreetMap contributors, available under the Open Database License (ODbL).
+Coast: Natural Earth (naturalearthdata.com), public domain; stored as degrees × 1e4 (about 10 m), delta-encoded.
 """
 import json, math, os, re, sys, glob, datetime, shutil, subprocess
 
-FINE, COARSE, PTS = 0.05, 0.25, 1.0
+FINE, COARSE, PTS, SEA = 0.05, 0.25, 1.0, 2.0
 MAIN = r'^(motorway|trunk|primary|secondary|tertiary)$'
 ROAD = r'^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$'
 Q = 1e5
@@ -136,6 +138,39 @@ def read_poly(path):
     return rings
 
 
+def build_sea(src, out):
+    """Natural Earth coastline (it includes the Caspian Sea) cut into 2° squares. A line crossing into the next
+    square keeps that one segment in both squares, so the distance to it is right from either side."""
+    path = os.path.join(src, 'ne_10m_coastline.geojson')
+    if not os.path.exists(path): print('no coastline file, skipping the sea'); return [], 0
+    os.makedirs(os.path.join(out, 's'), exist_ok=True)
+    tiles = {}
+    for f in json.load(open(path, encoding='utf-8'))['features']:
+        g = f.get('geometry') or {}
+        lines = g.get('coordinates') or []
+        if g.get('type') == 'LineString': lines = [lines]
+        for L in lines:
+            piece, key = [], None
+            for x, y in L:
+                k = (math.floor(x / SEA), math.floor(y / SEA))
+                if key is not None and k != key:
+                    piece.append((x, y)); tiles.setdefault(key, []).append(piece)
+                    piece = [piece[-2]]
+                piece.append((x, y)); key = k
+            if key is not None and len(piece) >= 2: tiles.setdefault(key, []).append(piece)
+    size = 0
+    for (ix, iy), pieces in tiles.items():
+        enc = []
+        for pc in pieces:
+            flat, px, py = [], 0, 0
+            for x, y in pc:
+                qx, qy = round(x * 1e4), round(y * 1e4); flat += [qx - px, qy - py]; px, py = qx, qy
+            enc.append(flat)
+        body = json.dumps(enc, separators=(',', ':'))
+        open(os.path.join(out, 's', f'{ix}_{iy}.json'), 'w').write(body); size += len(body)
+    return sorted(f'{ix}_{iy}' for ix, iy in tiles), size
+
+
 def main(src, out):
     """Regions are read one at a time; every square piece goes to a scratch file that is sorted on disk,
     so even large countries need little memory."""
@@ -186,15 +221,17 @@ def main(src, out):
             items.append(item)
     flush()
     os.remove(srt)
+    sea_keys, sea_size = build_sea(src, out)
+    keys['s'] = sea_keys; sizes['s'] = sea_size
     areas = []
     for p in sorted(glob.glob(os.path.join(src, '*.poly'))):
         for r in read_poly(p): areas.append([[round(x, 4), round(y, 4)] for x, y in r])
     index = {
         'v': 1, 'built': datetime.date.today().isoformat(),
-        'sizes': {'f': FINE, 'c': COARSE, 'p': PTS},
+        'sizes': {'f': FINE, 'c': COARSE, 'p': PTS, 's': SEA},
         'areas': areas,                               # outlines of the regions this data covers
-        'f': sorted(keys['f']), 'c': sorted(keys['c']), 'p': sorted(keys['p']),
-        'attribution': '© OpenStreetMap contributors (ODbL)',
+        'f': sorted(keys['f']), 'c': sorted(keys['c']), 'p': sorted(keys['p']), 's': keys['s'],
+        'attribution': '© OpenStreetMap contributors (ODbL); coast: Natural Earth (public domain)',
     }
     json.dump(index, open(os.path.join(out, 'index.json'), 'w'), separators=(',', ':'))
     open(os.path.join(out, '.nojekyll'), 'w').close()
